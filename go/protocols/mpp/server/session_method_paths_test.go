@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	solana "github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/rpc"
+
 	"github.com/solana-foundation/pay-kit/go/internal/testutil"
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
@@ -161,6 +164,121 @@ func TestCloseOnIdleSettlesOnce(t *testing.T) {
 		t.Fatalf("settling a sealed channel returned %q %v, want the recorded signature", signature, err)
 	}
 	opened.session.closeOnIdle("unknown-channel")
+}
+
+// settlementRPC is the fake cluster that answers blockhash liveness with
+// live and runs polled, once, in place of the next status poll.
+type settlementRPC struct {
+	*testutil.FakeRPC
+	live   bool
+	polled func()
+}
+
+func (r *settlementRPC) IsBlockhashValid(context.Context, solana.Hash, rpc.CommitmentType) (*rpc.IsValidBlockhashResult, error) {
+	return &rpc.IsValidBlockhashResult{Value: r.live}, nil
+}
+
+func (r *settlementRPC) GetSignatureStatuses(ctx context.Context, search bool, signatures ...solana.Signature) (*rpc.GetSignatureStatusesResult, error) {
+	if polled := r.polled; polled != nil {
+		r.polled = nil
+		polled()
+		return &rpc.GetSignatureStatusesResult{Value: []*rpc.SignatureStatusesResult{nil}}, nil
+	}
+	return r.FakeRPC.GetSignatureStatuses(ctx, search, signatures...)
+}
+
+// finalClose returns a close carrying a final voucher of 100.
+func finalClose(t *testing.T, opened openedSession) *intents.ClosePayload {
+	t.Helper()
+	voucher, err := opened.client.VoucherAction(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &intents.ClosePayload{ChannelID: opened.channelID, Voucher: &voucher.Voucher.Voucher}
+}
+
+func TestCloseSettlementSurvivesACanceledRequest(t *testing.T) {
+	opened := newOpenedSession(t)
+	store := opened.session.core.store
+	cluster := &settlementRPC{FakeRPC: opened.fake}
+	opened.session.rpc = cluster
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sentBefore := len(opened.fake.Sent)
+	var atPoll *ChannelState
+	cluster.polled = func() {
+		cancel()
+		atPoll, _ = store.GetChannel(context.Background(), opened.channelID)
+	}
+	reference, err := opened.session.handleClose(ctx, finalClose(t, opened))
+	if err != nil || len(opened.fake.Sent) != sentBefore+1 {
+		t.Fatalf("close: %v, sent %d, want 1", err, len(opened.fake.Sent)-sentBefore)
+	}
+	first := opened.fake.Sent[sentBefore].Signatures[0].String()
+	if atPoll == nil || atPoll.Sealed || atPoll.SettledSignature == nil || *atPoll.SettledSignature != first ||
+		atPoll.SettlementBlockhash == nil {
+		t.Fatalf("at the first poll: %+v", atPoll)
+	}
+	state, err := store.GetChannel(context.Background(), opened.channelID)
+	if err != nil || reference != first || !state.Sealed || *state.SettledSignature != first {
+		t.Fatalf("after close: %q %+v %v, want sealed by %s", reference, state, err, first)
+	}
+}
+
+func TestACloseRetryReconcilesTheStoredSettlement(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]struct {
+		status  *rpc.SignatureStatusesResult
+		live    bool
+		outcome string
+	}{
+		"landed":          {&rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusFinalized}, true, "sealed"},
+		"unseen, live":    {nil, true, "in progress"},
+		"processed, live": {&rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusProcessed}, true, "in progress"},
+		"failed on-chain": {&rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusConfirmed, Err: "InstructionError"}, true, "resettled"},
+		"unseen, expired": {nil, false, "resettled"},
+	}
+	for name, tc := range cases {
+		opened := newOpenedSession(t)
+		store := opened.session.core.store
+		opened.session.rpc = &settlementRPC{FakeRPC: opened.fake, live: tc.live}
+		final := finalClose(t, opened)
+		if _, err := opened.session.core.ProcessClose(ctx, final); err != nil {
+			t.Fatal(err)
+		}
+		stored, blockhash := solana.Signature{7}.String(), solana.Hash{9}.String()
+		if _, err := store.UpdateChannel(ctx, opened.channelID, func(current *ChannelState) (ChannelState, error) {
+			next := current.clone()
+			next.SettledSignature, next.SettlementBlockhash = &stored, &blockhash
+			return next, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		opened.fake.Statuses[stored] = tc.status
+		sentBefore := len(opened.fake.Sent)
+		reference, err := opened.session.handleClose(ctx, final)
+		sent := len(opened.fake.Sent) - sentBefore
+		state, _ := store.GetChannel(ctx, opened.channelID)
+		switch tc.outcome {
+		case "sealed":
+			if err != nil || sent != 0 || reference != stored || !state.Sealed || *state.SettledSignature != stored {
+				t.Errorf("%s: %q %v, sent %d, %+v", name, reference, err, sent, state)
+			}
+		case "in progress":
+			if !hasCode(err, core.ErrCodeSettlementInProgress) || sent != 0 || state.Sealed ||
+				*state.SettledSignature != stored || *state.SettlementBlockhash != blockhash {
+				t.Errorf("%s: %v, sent %d, %+v", name, err, sent, state)
+			}
+		case "resettled":
+			if err != nil || sent != 1 {
+				t.Fatalf("%s: %v, sent %d", name, err, sent)
+			}
+			resettled := opened.fake.Sent[sentBefore].Signatures[0].String()
+			if reference != resettled || !state.Sealed || *state.SettledSignature != resettled {
+				t.Errorf("%s: %q %+v, want sealed by %s", name, reference, state, resettled)
+			}
+		}
+	}
 }
 
 func TestCloseOnIdleWithoutASignerOnlyFlagsTheClose(t *testing.T) {
