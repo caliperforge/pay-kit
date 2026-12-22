@@ -494,50 +494,100 @@ func (s *Session) handleClose(ctx context.Context, payload *intents.ClosePayload
 	return reference, nil
 }
 
+// settlementTimeout bounds a close's settlement, which outlives its request.
+const settlementTimeout = 2 * confirmationTimeout
+
 // closeAndSettleChannel submits settle_and_seal + distribute for a
 // close-pending channel as one merchant-signed transaction, waits for
 // confirmation and marks the channel sealed. Returns "" when the channel
 // does not exist and the recorded signature when it is already sealed.
 func (s *Session) closeAndSettleChannel(ctx context.Context, channelID string) (string, error) {
-	state, err := s.core.store.GetChannel(ctx, channelID)
-	if err != nil || state == nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settlementTimeout)
+	defer cancel()
+	stored, err := s.core.store.GetChannel(ctx, channelID)
+	if err != nil || stored == nil {
 		return "", err
 	}
-	if state.Sealed {
+	state := *stored
+	for !state.Sealed {
 		if state.SettledSignature != nil {
-			return *state.SettledSignature, nil
+			state, err = s.reconcileSettlement(ctx, state)
+		} else {
+			state, err = s.sendSettlement(ctx, state)
 		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if state.SettledSignature == nil {
 		return "", nil
 	}
+	return *state.SettledSignature, nil
+}
+
+// sendSettlement stores a new settlement's signature on a channel that holds
+// none, then broadcasts it and seals the channel once it confirms. A channel
+// another close stored first is returned as stored, and nothing is sent.
+func (s *Session) sendSettlement(ctx context.Context, state ChannelState) (ChannelState, error) {
 	merchant := s.signer.PublicKey()
-	instructions, err := s.core.settlementInstructionsForState(*state, channelID, merchant)
+	instructions, err := s.core.settlementInstructionsForState(state, state.ChannelID, merchant)
 	if err != nil {
-		return "", err
+		return ChannelState{}, err
 	}
 	blockhash, _, err := latestBlockhash(ctx, s.rpc)
 	if err != nil {
-		return "", core.WrapError(core.ErrCodeRPC, "fetch settlement blockhash", err)
+		return ChannelState{}, core.WrapError(core.ErrCodeRPC, "fetch settlement blockhash", err)
 	}
 	tx, err := solana.NewTransaction(instructions, solana.MustHashFromBase58(blockhash), solana.TransactionPayer(merchant))
 	if err != nil {
-		return "", fmt.Errorf("build settlement transaction: %w", err)
+		return ChannelState{}, fmt.Errorf("build settlement transaction: %w", err)
 	}
 	if err := solanatx.SignTransaction(tx, s.signer); err != nil {
-		return "", fmt.Errorf("sign settlement transaction: %w", err)
+		return ChannelState{}, fmt.Errorf("sign settlement transaction: %w", err)
 	}
 	wire, err := tx.MarshalBinary()
 	if err != nil {
-		return "", fmt.Errorf("encode settlement transaction: %w", err)
+		return ChannelState{}, fmt.Errorf("encode settlement transaction: %w", err)
 	}
 	settlement, err := txv1.Decode(wire)
 	if err != nil {
-		return "", fmt.Errorf("encode settlement transaction: %w", err)
-	}
-	if err := broadcastAndConfirm(ctx, s.rpc, settlement, "settle"); err != nil {
-		return "", core.WrapError(core.ErrCodeRPC, "settle channel", err)
+		return ChannelState{}, fmt.Errorf("encode settlement transaction: %w", err)
 	}
 	settled := tx.Signatures[0].String()
-	if _, err := s.core.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
+	claimed := false
+	state, err = s.core.store.UpdateChannel(ctx, state.ChannelID, func(current *ChannelState) (ChannelState, error) {
+		claimed = false
+		if current == nil {
+			return ChannelState{}, fmt.Errorf("channel %s disappeared during settle", state.ChannelID)
+		}
+		if current.Sealed || current.SettledSignature != nil {
+			return *current, nil
+		}
+		claimed = true
+		next := current.clone()
+		next.SettledSignature, next.SettlementBlockhash = &settled, &blockhash
+		return next, nil
+	})
+	if err != nil || !claimed {
+		return state, err
+	}
+	if err := broadcastSessionTransaction(ctx, s.rpc, settlement, "settle"); err != nil {
+		if solanatx.IsPreflightRejection(err) {
+			if _, clearErr := s.clearSettlement(ctx, state.ChannelID, settled); clearErr != nil {
+				err = fmt.Errorf("%w (releasing the unsent settlement failed: %w)", err, clearErr)
+			}
+		}
+		return ChannelState{}, core.WrapError(core.ErrCodeRPC, "settle channel", err)
+	}
+	if _, err := waitForStatus(ctx, s.rpc, tx.Signatures[0], rpc.ConfirmationStatusConfirmed, "settle"); err != nil {
+		return ChannelState{}, core.WrapError(core.ErrCodeRPC, "settle channel", err)
+	}
+	return s.sealSettlement(ctx, state.ChannelID, settled)
+}
+
+// sealSettlement marks channelID sealed by its landed settlement.
+func (s *Session) sealSettlement(ctx context.Context, channelID, settled string) (ChannelState, error) {
+	return s.core.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
 		if current == nil {
 			return ChannelState{}, fmt.Errorf("channel %s disappeared during settle", channelID)
 		}
@@ -548,8 +598,68 @@ func (s *Session) closeAndSettleChannel(ctx context.Context, channelID string) (
 		next.Sealed = true
 		next.SettledSignature = &settled
 		return next, nil
-	}); err != nil {
-		return "", err
+	})
+}
+
+// clearSettlement drops signature from channelID only while the channel is
+// unsealed and still holds it, and returns the channel as stored.
+func (s *Session) clearSettlement(ctx context.Context, channelID, signature string) (ChannelState, error) {
+	return s.core.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
+		if current == nil {
+			return ChannelState{}, fmt.Errorf("channel %s disappeared during settle", channelID)
+		}
+		if current.Sealed || current.SettledSignature == nil || *current.SettledSignature != signature {
+			return *current, nil
+		}
+		next := current.clone()
+		next.SettledSignature, next.SettlementBlockhash = nil, nil
+		return next, nil
+	})
+}
+
+type blockhashValidator interface {
+	IsBlockhashValid(ctx context.Context, blockhash solana.Hash, commitment rpc.CommitmentType) (*rpc.IsValidBlockhashResult, error)
+}
+
+// reconcileSettlement resolves the stored settlement of an unsealed channel
+// before anything new is sent: it seals one that landed, clears one that
+// failed or can no longer land, and otherwise refuses. It returns the
+// channel as stored afterwards. The blockhash is read before the status: the
+// confirmed bank lags the processed one, so a blockhash expired there has
+// expired everywhere, and a status still null after that expiry can never
+// appear.
+func (s *Session) reconcileSettlement(ctx context.Context, state ChannelState) (ChannelState, error) {
+	stored := *state.SettledSignature
+	signature, err := solana.SignatureFromBase58(stored)
+	if err != nil {
+		return ChannelState{}, fmt.Errorf("invalid stored settlement signature: %w", err)
 	}
-	return settled, nil
+	// Without IsBlockhashValid or a stored blockhash the expiry cannot be
+	// read: an unseen settlement counts as expired, so the retry settles
+	// again. A failed liveness read counts as live until a later retry.
+	live := false
+	if validator, ok := s.rpc.(blockhashValidator); ok && state.SettlementBlockhash != nil {
+		blockhash, err := solana.HashFromBase58(*state.SettlementBlockhash)
+		if err != nil {
+			return ChannelState{}, fmt.Errorf("invalid stored settlement blockhash: %w", err)
+		}
+		valid, err := validator.IsBlockhashValid(ctx, blockhash, rpc.CommitmentConfirmed)
+		live = err != nil || valid == nil || valid.Value
+	}
+	out, err := s.rpc.GetSignatureStatuses(ctx, true, signature)
+	if err != nil {
+		return ChannelState{}, core.WrapError(core.ErrCodeRPC, "read settlement status", err)
+	}
+	var status *rpc.SignatureStatusesResult
+	if out != nil && len(out.Value) > 0 {
+		status = out.Value[0]
+	}
+	switch {
+	case status != nil && status.Err == nil && (status.ConfirmationStatus == rpc.ConfirmationStatusConfirmed ||
+		status.ConfirmationStatus == rpc.ConfirmationStatusFinalized):
+		return s.sealSettlement(ctx, state.ChannelID, stored)
+	case status != nil && status.Err != nil, status == nil && !live:
+		return s.clearSettlement(ctx, state.ChannelID, stored)
+	}
+	return ChannelState{}, settlementInProgress(stored, nil)
 }
