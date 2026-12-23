@@ -1,0 +1,14 @@
+{
+  "autoReview": [],
+  "strictness": 2,
+  "customContext": {
+    "files": [
+      {
+        "path": "docs/paykit-interface.md",
+        "scope": [
+          "**"
+        ]
+      }
+    ]
+  }
+}
